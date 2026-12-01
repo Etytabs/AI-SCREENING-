@@ -8,6 +8,7 @@ import { NoCallSelected, Notice, PageHeader } from "../../../components/workflow
 import { useWorkspace } from "../../../components/workflow/WorkspaceContext";
 import { ApiError } from "../../../lib/api";
 import { DEMO_ROLE_CONFIG } from "../../../lib/demo-roles";
+import { exportScreeningWorkbook } from "../../../lib/screening-export";
 import type { ApplicationRow, PendingUpload } from "../../../lib/types";
 
 function PendingAssociations({ pending, rows, onAssociate }: {
@@ -54,12 +55,21 @@ function PendingAssociations({ pending, rows, onAssociate }: {
 }
 
 export default function ApplicationsPage() {
+  const { callId } = useWorkspace();
+  return <ApplicationsForCall key={callId} />;
+}
+
+function ApplicationsForCall() {
   const { client, callId, call, role, callsState, refreshCalls } = useWorkspace();
   const [rows, setRows] = useState<ApplicationRow[] | null>(null);
   const [allRows, setAllRows] = useState<ApplicationRow[]>([]);
   const [pending, setPending] = useState<PendingUpload[]>([]);
   const [filters, setFilters] = useState<ResultFilters>({});
   const [error, setError] = useState<string | null>(null);
+  const [screeningError, setScreeningError] = useState<string | null>(null);
+  const [startingScreening, setStartingScreening] = useState(false);
+  const [exporting, setExporting] = useState(false);
+  const [exportError, setExportError] = useState(false);
 
   const load = useCallback(async () => {
     if (!callId) return;
@@ -79,21 +89,36 @@ export default function ApplicationsPage() {
   }, [client, callId, filters]);
 
   useEffect(() => {
-    setRows(null);
-  }, [callId]);
-
-  useEffect(() => {
     load();
   }, [load]);
 
   useEffect(() => {
-    if (!rows?.some((r) => ["QUEUED", "RUNNING"].includes(r.screening_status))) return;
-    const timer = setTimeout(load, 2000);
+    if (!allRows.some((r) => ["QUEUED", "RUNNING"].includes(r.screening_status))) return;
+    const timer = setInterval(load, 2000);
     return () => clearTimeout(timer);
-  }, [rows, load]);
+  }, [allRows, load]);
 
-  const canUpload = DEMO_ROLE_CONFIG[role].capabilities.canUploadApplications && !!call && ["READY_FOR_SUBMISSIONS", "SCREENING", "REVIEW"].includes(call.status);
-  const unscreened = allRows.filter((r) => r.screening_status === "NOT_SCREENED").length;
+  const capabilities = DEMO_ROLE_CONFIG[role].capabilities;
+  const requirementsConfirmed = !!call && ["READY_FOR_SUBMISSIONS", "SCREENING", "REVIEW"].includes(call.status);
+  const canUpload = capabilities.canUploadApplications && requirementsConfirmed;
+  const canScreen = capabilities.canRunScreening && requirementsConfirmed;
+  const unscreened = allRows.filter((r) => r.screening_status === "NOT_SCREENED").map((r) => r.id);
+  const screeningActive = allRows.some((r) => ["QUEUED", "RUNNING"].includes(r.screening_status));
+
+  async function startScreening() {
+    if (!callId || !canScreen || startingScreening || screeningActive || !unscreened.length) return;
+    setStartingScreening(true);
+    setScreeningError(null);
+    try {
+      await client.screenCall(callId, unscreened);
+      await Promise.all([load(), refreshCalls()]);
+    } catch (e) {
+      setScreeningError(e instanceof ApiError ? e.message : "Unable to start screening.");
+    } finally {
+      setStartingScreening(false);
+    }
+  }
+
   const uploadBody = !call ? null : !DEMO_ROLE_CONFIG[role].capabilities.canUploadApplications ? (
     <Notice kind="info" title="Read-only">This demo role cannot upload applications.</Notice>
   ) : !canUpload ? (
@@ -114,8 +139,14 @@ export default function ApplicationsPage() {
         eyebrow="GRANT SCREENING / APPLICATIONS"
         title="Applications"
         intro="Upload submissions and compare screening results across the call. Every result links to its evidence."
-        actions={allRows.length ? <Link className="ghost-button" href="/dashboard/screening">{unscreened ? `Screen ${unscreened} new application(s)` : "Screening"}</Link> : undefined}
+        actions={canScreen && (unscreened.length > 0 || startingScreening || screeningActive) ? (
+          <button className="dark-button" disabled={startingScreening || screeningActive} onClick={startScreening}>
+            {startingScreening ? "Starting screening…" : screeningActive ? "Screening in progress…" : `Screen ${unscreened.length} new application(s)`}
+          </button>
+        ) : allRows.length ? <Link className="ghost-button" href="/dashboard/screening">Screening details</Link> : undefined}
       />
+      {screeningError && <Notice kind="error" title="Screening problem">{screeningError}</Notice>}
+      {screeningActive && <Notice kind="loading" title="Screening in progress">Results update automatically on this page.</Notice>}
       {callsState === "ready" && !callId && <NoCallSelected />}
       {error && <Notice kind="error" title="Applications unavailable">{error}</Notice>}
       {callId && !rows && !error && <Notice kind="loading" title="Loading applications…" />}
@@ -124,6 +155,19 @@ export default function ApplicationsPage() {
       {rows && allRows.length > 0 && (
         <section className="panel">
           <h2>Screening results</h2>
+          <button className="ghost-button" disabled={exporting} onClick={async () => {
+            if (!call) return;
+            setExporting(true);
+            setExportError(false);
+            try {
+              await exportScreeningWorkbook(call.reference || call.id, allRows);
+            } catch {
+              setExportError(true);
+            } finally {
+              setExporting(false);
+            }
+          }}>{exporting ? "Preparing Excel…" : "Export call to Excel"}</button>
+          {exportError && <p role="alert" className="form-error">Could not export the screening workbook.</p>}
           <ResultsTable rows={rows} filters={filters} onFiltersChange={setFilters} />
         </section>
       )}
